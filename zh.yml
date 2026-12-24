@@ -1,0 +1,91 @@
+name: Build Skydive Chinese unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare build tools
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Clone upstream Skydive (pinned) and free-account patch
+        run: |
+          git clone https://github.com/JuanQuenga/skydive-ios.git upstream
+          git -C upstream checkout 10456012c84261a648005dc594c07bde4c5a5370
+          git clone --depth 1 https://github.com/moabd58/skydive-ios-build.git freebuild
+
+      - name: Patch for free Apple account signing
+        run: |
+          python3 freebuild/patch_free_account.py upstream
+
+      - name: Apply Simplified Chinese localisation
+        run: |
+          python3 patch_zh.py upstream
+          git -C upstream diff --stat
+
+      - name: Build unsigned IPA
+        run: |
+          cd upstream
+          bash Scripts/build-macos.sh || echo "::warning::build script exited non-zero; checking for packaged IPA"
+          test -f .build/cell-use-demo-unsigned.ipa
+
+      - name: Verify IPA contents
+        run: |
+          python3 - <<'PY'
+          import plistlib, zipfile
+          ipa = "upstream/.build/cell-use-demo-unsigned.ipa"
+          with zipfile.ZipFile(ipa) as z:
+              names = z.namelist()
+              assert not any("GlideTunnel" in n for n in names), "tunnel extension still embedded"
+              info = [n for n in names if n.endswith(".app/Info.plist")][0]
+              plist = plistlib.loads(z.read(info))
+              print("bundle id:", plist.get("CFBundleIdentifier"))
+              print("version:", plist.get("CFBundleShortVersionString"), plist.get("CFBundleVersion"))
+              print("minimum iOS:", plist.get("MinimumOSVersion"))
+              assert plist.get("CFBundleIdentifier") == "com.moabd58.skydive"
+          PY
+          cp upstream/.build/cell-use-demo-unsigned.ipa Skydive-zh-unsigned.ipa
+          shasum -a 256 Skydive-zh-unsigned.ipa | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skydive-zh-unsigned-ipa
+          path: |
+            Skydive-zh-unsigned.ipa
+            SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish IPA as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="zh-build-${{ github.run_number }}"
+          cat > release-notes.md <<'EOF'
+          Skydive 简体中文界面版未签名 IPA（非官方）。
+          基于 JuanQuenga/skydive-ios（Apache-2.0）与 moabd58/skydive-ios-build
+          的免费账号补丁：移除内置 packet-tunnel 扩展与 Network Extension
+          权限，需配合外部回环 VPN（LocalDevVPN / Clash Mi loopback）使用。
+          用全能签等工具以自己的免费 Apple ID 签名安装（7 天有效），
+          bundle ID 保持 com.moabd58.skydive，可覆盖英文版。
+          需要 iOS 27、开发者模式开启的 iPhone，以及有 Skydive 权限的
+          ChatGPT 账号。仅界面汉化，不含中文输入与 CarPlay。
+          EOF
+          gh release create "$tag" Skydive-zh-unsigned.ipa SHA256SUMS \
+            --title "Skydive 中文版未签名 IPA ($tag)" \
+            --notes-file release-notes.md
